@@ -13,9 +13,15 @@ Flow for one question
                         for 4 s while reading the paragraphs: re-explain as numbered steps", and the previous look
                         as reference so the facts stay the same
   4. Keep / Go back     /agent/resolve (the student's answer is the feedback logged for retraining)
+
+Recording (hci/agent/record.py): each question is a `query` step in markers.csv (from the moment it is sent), every
+look the LLM writes is a row of generations.csv, and the question text, generation time and cost go into that
+answer's interactions.csv row.
 """
 
 import threading
+
+from ..clock import now
 
 from fastapi import Body
 from fastapi.responses import JSONResponse
@@ -32,7 +38,9 @@ class ArrowService:
         self.looks = list(self.cfg.looks)
         self.meta = self.cfg.study["looks"]
         self.turns = {}
+        self.asked = 0
         self._lock = threading.Lock()
+        runtime.llm_status = writer.status
 
     # ------------------------------------------------------------------ helpers
     def _label(self, look):
@@ -80,21 +88,33 @@ class ArrowService:
         question = " ".join(str(question).split())[:600]
         if not question:
             return JSONResponse({"error": "Type a question first."}, status_code=400)
+        with self._lock:
+            self.asked += 1
+            qid = f"Q{self.asked:03d}"
+        t_ask = now()
+        self.rt.step("query", "start", qid, t_ask)
         start, prior = self.first_look()
         try:
             res = self.writer.write(question, start)
         except LLMUnavailable as e:
+            self.rt.rec.generation(qid, start, "initial", error=e)
+            self.rt.step("chat", "start")
             return JSONResponse({"error": str(e)}, status_code=503)
-        with self._lock:
-            n = len(self.turns) + 1
-        reg = self.rt.register(f"Q{n:03d}", "other", self.looks, start, "arrow")
+        self.rt.rec.generation(qid, start, "initial", res)
+        reg = self.rt.register(qid, "other", self.looks, start, "arrow")
         if not reg.get("ok"):
             return JSONResponse({"error": reg.get("error", "could not start")}, status_code=500)
         cid = reg["cid"]
+        turn = {"question": question, "seen": [start], "current": start, "reference": res.blocks, "qid": qid,
+                "gen_s": float(res.seconds or 0), "cost": float(res.cost_usd or 0), "t_ask": t_ask}
+        page = self.rt.pages.get(cid)
+        if page is not None:
+            page.extra = lambda: {"question": turn["question"], "generation_s": round(turn["gen_s"], 2),
+                                  "cost_usd": round(turn["cost"], 5)}
         with self._lock:
-            self.turns[cid] = {"question": question, "seen": [start], "current": start, "reference": res.blocks}
+            self.turns[cid] = turn
         self._prefetch_next(cid)
-        return {"cid": cid, "look": start, "blocks": res.blocks, "prior": prior, **self._payload(res)}
+        return {"cid": cid, "query_id": qid, "look": start, "blocks": res.blocks, "prior": prior, **self._payload(res)}
 
     def look(self, cid, look, why="auto", emotion=None):
         turn = self.turns.get(cid)
@@ -104,8 +124,12 @@ class ArrowService:
         try:
             res = self.writer.write(turn["question"], look, reason, turn["reference"])
         except LLMUnavailable as e:
+            self.rt.rec.generation(turn["qid"], look, why, error=e, reason=reason)
             return JSONResponse({"error": str(e)}, status_code=503)
+        self.rt.rec.generation(turn["qid"], look, why, res, reason=reason)
         with self._lock:
+            turn["gen_s"] += float(res.seconds or 0)
+            turn["cost"] += float(res.cost_usd or 0)
             turn["current"] = look
             if look not in turn["seen"]:
                 turn["seen"].append(look)

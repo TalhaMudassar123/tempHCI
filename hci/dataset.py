@@ -82,6 +82,8 @@ def find_sessions(roots):
             info = json.loads(s.read_text(encoding="utf-8"))
             if info.get("status") != "complete" or (info.get("flags") or {}).get("pilot"):
                 continue
+            if info.get("mode") == "inference":          # Live Arrow sessions are not part of the study dataset
+                continue
             rel = f.relative_to(root).parts
             laptop = rel[0] if len(rel) > 1 else root.name
             out.append((f, laptop))

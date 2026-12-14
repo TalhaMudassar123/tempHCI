@@ -17,6 +17,10 @@ html, body { height: 100%; overflow: hidden; }
   border: 1px solid var(--line); background: var(--glass); backdrop-filter: blur(8px); font-size: 12px; color: var(--muted); white-space: nowrap;
 }
 .ar-sense .icon { width: 14px; height: 14px; flex: none; }
+/* participant sessions (python run.py arrow --participant ...): end the chat and go to the last questions */
+.ar-finish { margin-left: auto; height: 32px; padding: 0 12px; font-size: 12.5px; white-space: nowrap; }
+.ar-finish + .ar-sense { margin-left: 0; }
+.ar-finish .icon { width: 14px; height: 14px; }
 .ar-sense b { font-weight: 500; color: var(--ink-2); }
 .ar-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); flex: none; transition: background .4s, box-shadow .4s; }
 .ar-dot.calm { background: var(--good); box-shadow: 0 0 0 4px var(--good-soft); }

@@ -151,8 +151,61 @@ To use Claude instead: `agent.generator.provider: anthropic`, `model: claude-opu
 columns as `adaptations.csv`** plus `policy`, `reason`, `scores`, `page`. So live use is more training data:
 `python run.py train --include-live`.
 
-## 4. Tests
+## 4. Recording participants during inference
 
+`python run.py arrow --participant P201` runs Live Arrow as a recorded session, with the same instruments and files as
+the study (`python run.py session`) and the earlier data-collection platform (hci-llm-emotion-adaptive-menus), so
+inference data can be analysed, merged, exported and trained on with the same code. Code:
+[hci/agent/record.py](../hci/agent/record.py), [web/arrow/participant.js](../web/arrow/participant.js).
+
+```powershell
+python run.py arrow --participant P201                     # webcam emotion + gaze, kiosk window
+python run.py arrow --participant P201 --sensors mock --pilot --windowed   # dry run -> data/_pilot/inference/
+python run.py arrow --participant P201 --no-gaze           # emotion only (no gaze calibration)
+python run.py export --inference                           # data/inference/* -> data/exports/inference/
+```
+
+**Flow.** consent → demographics → webcam gaze calibration (if an eye tracker runs) → SAM (valence, arousal, dominance,
+1–9) → chat: camera check (calm face), then any number of questions; after each answer (when the next question is sent
+or *Finish session* is pressed) satisfaction 1–7 and, if the look changed, which look helped most → SAM again →
+favourite look + comment → debrief (keep or delete my data) → thank you. The session ends by itself after the
+debrief; Ctrl+C in the terminal or Ctrl+Shift+Q on the page stops it early (status `aborted`, data kept). Declining
+consent or choosing *delete my data* removes the folder, as in the study. Gaze, GSR and heart rate follow
+[config/devices.yaml](../config/devices.yaml) (GSR / HR adapters from the data-collection platform: Shimmer, LSL, serial,
+Polar H10). The researcher can watch the annotated webcam at `/monitor`.
+
+**What was kept from the training platform, and what was not.** Kept: participant code and `session.json`, consent,
+demographics, SAM self-report (the ground truth for the webcam emotion), gaze calibration with validation error,
+markers of every phase on one master clock, all sensor streams, click / key-type / mouse / scroll logging, on-screen
+rectangles for gaze mapping, debrief with withdrawal, and the 10 Hz `merged.csv` (now with `gsr_us` / `hr_bpm` when
+recorded). Not kept: emotion induction (films, MIST, copying), the website tasks and their sabotage, and NASA-TLX:
+those manipulated or measured the training tasks, while inference observes the student's own questions.
+
+**Files** (`data/inference/<participant>/`, all `t` on the master clock):
+
+| File | Contents |
+|---|---|
+| `session.json` | participant, status, clock, sensors, client screen, gaze calibration, calm-face baseline, policy + model hash, LLM providers and spend, adaptation rule, steps |
+| `markers.csv` | `t, step, step_type, phase, query_id, event`: `consent`, `demographics`, `calibration`, `sam_pre`, `chat`, `baseline` (camera check), `query` (one per question, `Q001`…), `rating`, `sam_post`, `final`, `debrief`, `end` |
+| `questionnaires.csv` | consent, demographics, `sam` (tags `pre_session` / `post_session`), `query` satisfaction + preferred look, final, debrief |
+| `emotion.csv`, `gaze.csv`, `gsr.csv`, `hr.csv` | sensor streams |
+| `events.csv`, `mouse.csv`, `aoi.csv` | behaviour (study format; key events store the key type only, never text) |
+| `looks.csv`, `decisions.csv` | every look shown; every look change (adaptations.csv columns + policy, reason, scores) |
+| `interactions.csv` | one row per question: the study's columns + `question`, `generation_s`, `cost_usd` |
+| `generations.csv` | every look the LLM wrote: provider, model, seconds, cost, fallbacks, the reason in the prompt |
+| `merged.csv` | 10 Hz timeline (built at the end; `python run.py export --inference --rebuild` rebuilds it) |
+
+Inference sessions are kept out of the study dataset (`python run.py dataset`) and out of `python run.py train` by
+default; `train --include-live` adds their decisions and answer ratings as training examples. Without `--participant`,
+Live Arrow still writes the behaviour streams, markers and `merged.csv` to `data/_live/<time>/`, anonymously.
+The on-screen consent and debrief texts are in [web/arrow/content/](../web/arrow/content/): fill in the bracketed
+details before the first participant.
+
+## 5. Tests
+
+`tests/test_inference_recording.py`: a participant walks the whole recorded session over HTTP (simulated webcam,
+gaze, GSR and heart rate; offline answers) and every file is checked, including `merged.csv`, the export and the
+training exclusion; declining or withdrawing deletes the folder; stopping early marks the session aborted.
 `tests/test_agent.py`: the dataset builder reads the study's files; the model recovers the synthetic hidden rule and beats
 both baselines; the policy switches to the best look or holds; the full HTTP flow with a simulated face (register → frown →
 switch → keep → manual → end) and that its log can be trained on; other origins are refused; generation failures are clean;

@@ -150,7 +150,11 @@ def cmd_camera(args):
 
 
 def cmd_export(args):
-    sessions, written = export.export_all(rebuild=args.rebuild)
+    if args.inference:
+        sessions, written = export.export_all(root=paths.DATA / "inference", out=paths.EXPORTS / "inference",
+                                              rebuild=args.rebuild, inference=True)
+    else:
+        sessions, written = export.export_all(rebuild=args.rebuild)
     console.print(f"Exported {len(sessions)} session(s):")
     for path in written:
         console.print(f"  {paths.rel(path)}")
@@ -257,42 +261,107 @@ def cmd_train(args):
     return 0
 
 
+def _live_runtime(args, cfg, hint):
+    """AgentRuntime for `agent` / `arrow`, recording a participant when --participant is given."""
+    from .agent.runtime import AgentRuntime, SessionExists
+    agent_cfg = cfg.study.get("agent") or {}
+    participant = getattr(args, "participant", None)
+    if participant and args.no_log:
+        console.print("[red]--participant records the session; it cannot be combined with --no-log.[/]")
+        return None
+    try:
+        return AgentRuntime(cfg, sensors=args.sensors, policy=args.policy or agent_cfg.get("policy", "auto"),
+                            log=not args.no_log, participant=participant, pilot=getattr(args, "pilot", False),
+                            gaze=getattr(args, "gaze", None))
+    except FileNotFoundError as exc:
+        console.print(f"[red]No trained model: {exc}[/]  Run [bold]python run.py {hint}[/] first, or use --policy rule.")
+    except SessionExists as exc:
+        console.print(f"[red]{exc}[/]")
+    return None
+
+
+def _start_sensors(runtime, args):
+    from .sensing import planned
+    if args.sensors != "off":
+        devices = dict(runtime.cfg.devices)
+        if not runtime.gaze:
+            devices["eye_tracker"] = {"adapter": "none"}
+        plan = planned(devices, mode=args.sensors)
+        console.print("Starting sensors: " + (", ".join(f"{k} = {v}" for k, v in plan.items()) or "none") + " …")
+    try:
+        runtime.start()
+    except Exception as exc:
+        console.print(f"[red]Sensor failed: {exc}[/]  Try --sensors mock (simulated), --sensors off"
+                      + (" or --no-gaze." if runtime.gaze else "."))
+        runtime.discard()
+        return False
+    return True
+
+
+def _recording_banner(runtime):
+    if runtime.participant:
+        console.print(f"Recording participant [bold]{runtime.participant}[/] to [bold]{paths.rel(runtime.folder)}[/]: "
+                      f"consent, demographics, {'gaze calibration, ' if runtime.gaze else ''}SAM, emotion"
+                      f"{', gaze' if runtime.gaze else ''}, behaviour, ratings, debrief.")
+        console.print("Researcher webcam view: [bold]/monitor[/] on the same address (never show it to the participant).")
+    elif runtime.log:
+        console.print(f"Logging to [bold]{paths.rel(runtime.folder)}[/] (--no-log to keep nothing; "
+                      "--participant P201 to record a participant)")
+
+
+def _serve_until_done(server, runtime, browser):
+    """Run until Ctrl+C, or until the participant reaches the end screen (then give the page a moment to flush)."""
+    import time
+    console.print("Ctrl+C to stop." + (" The session also ends by itself after the debrief." if runtime.participant else ""))
+    last = None
+    try:
+        while server.thread.is_alive():
+            server.thread.join(0.5)
+            if runtime.participant:
+                step = runtime.rec.open[1] if runtime.rec.open else ""
+                if step != last and step:
+                    console.print(f"  [dim]{time.strftime('%H:%M:%S')}[/]  step: {step}"
+                                  + (f" {runtime.rec.open[2]}" if runtime.rec.open[2] else ""))
+                    last = step
+            if runtime.done.is_set():
+                time.sleep(3)
+                break
+    except KeyboardInterrupt:
+        pass
+    if browser:
+        browser.close()
+    server.stop()
+    runtime.stop()
+    if runtime.participant:
+        st = runtime.rec.status
+        where = "(deleted: withdrawn / declined)" if runtime.rec.withdrawn or st == "declined" else paths.rel(runtime.folder)
+        console.print(f"Session {st}: {runtime.seq} look change(s), saved in {where}")
+
+
 def cmd_agent(args):
     """Run the live Generative-UI agent: webcam emotion + trained policy, for any page that loads its script."""
-    from .agent.runtime import AgentRuntime
     from .agent.server import create_agent_app
     from .browser import Browser
-    from .sensors import SensorError
     from .server import ServerThread
 
     cfg = config.load()
     agent_cfg = cfg.study.get("agent") or {}
-    try:
-        runtime = AgentRuntime(cfg, sensors=args.sensors, policy=args.policy or agent_cfg.get("policy", "auto"),
-                               log=not args.no_log)
-    except FileNotFoundError as exc:
-        console.print(f"[red]No trained model: {exc}[/]  Run [bold]python run.py train[/] first, or use --policy rule.")
+    runtime = _live_runtime(args, cfg, "train")
+    if runtime is None:
         return 1
     console.print(f"Policy: {runtime.policy_note}")
-    if args.sensors != "off":
-        console.print(f"Starting the emotion sensor ({args.sensors}) …")
-    try:
-        runtime.start()
-    except (SensorError, Exception) as exc:
-        console.print(f"[red]Sensor failed: {exc}[/]  Try --sensors mock (simulated) or --sensors off.")
-        runtime.stop()
+    if not _start_sensors(runtime, args):
         return 1
     host, port = cfg.study["server"]["host"], args.port or agent_cfg.get("port", 8770)
     try:
         server = ServerThread(create_agent_app(runtime), host, port).start()
     except RuntimeError as exc:
-        runtime.stop()
+        runtime.discard()
         console.print(f"[red]{exc}[/]")
         return 1
     console.print(f"Agent running at [bold]{server.url}[/]   demo portal: [bold]{server.url}/demo/[/]")
     console.print(f"Any page: <script type=\"module\" src=\"{server.url}/agent/genui-agent.js\"></script>")
-    if runtime.log:
-        console.print(f"Logging decisions to [bold]{paths.rel(runtime.folder)}[/] (--no-log to keep nothing)")
+    _recording_banner(runtime)
     if args.sensors == "mock":
         console.print("Simulated face: press [bold]Ctrl+Shift+F[/] on the page to make it frown.")
     browser = None if args.no_browser else Browser(cfg.study.get("browser", "edge"), kiosk=False).open(f"{server.url}/demo/")
@@ -421,19 +490,14 @@ def cmd_arrow(args):
     """Arrow, live: ask any question; an LLM writes the answer one look at a time; the webcam decides when to change."""
     from .agent.arrow import ArrowService
     from .agent.llm import LookWriter
-    from .agent.runtime import AgentRuntime
     from .agent.server import create_agent_app
     from .browser import Browser
-    from .sensors import SensorError
     from .server import ServerThread
 
     cfg = config.load()
     agent_cfg = cfg.study.get("agent") or {}
-    try:
-        runtime = AgentRuntime(cfg, sensors=args.sensors, policy=args.policy or agent_cfg.get("policy", "auto"),
-                               log=not args.no_log)
-    except FileNotFoundError as exc:
-        console.print(f"[red]No trained model: {exc}[/]  Run [bold]python run.py train-live[/] first, or use --policy rule.")
+    runtime = _live_runtime(args, cfg, "train-live")
+    if runtime is None:
         return 1
     providers = list(dict.fromkeys([args.provider, "offline"])) if args.provider else None
     writer = LookWriter(cfg.study["looks"], cfg.study.get("llm"), providers=providers)
@@ -443,36 +507,23 @@ def cmd_arrow(args):
     if ready and ready[0].startswith("offline"):
         console.print("[yellow]No OPENAI_API_KEY / GEMINI_API_KEY in .env: answers come from the 5 study questions "
                       "(offline mode).[/]")
-    if args.sensors != "off":
-        console.print(f"Starting the emotion sensor ({args.sensors}) …")
-    try:
-        runtime.start()
-    except (SensorError, Exception) as exc:
-        console.print(f"[red]Sensor failed: {exc}[/]  Try --sensors mock (simulated) or --sensors off.")
-        runtime.stop()
+    if not _start_sensors(runtime, args):
         return 1
     host, port = cfg.study["server"]["host"], args.port or agent_cfg.get("port", 8770)
     arrow = ArrowService(runtime, writer)
     try:
         server = ServerThread(create_agent_app(runtime, arrow), host, port).start()
     except RuntimeError as exc:
-        runtime.stop()
+        runtime.discard()
         console.print(f"[red]{exc}[/]")
         return 1
     console.print(f"Arrow running at [bold]{server.url}/arrow/[/]")
+    _recording_banner(runtime)
     if args.sensors == "mock":
         console.print("Simulated face: press [bold]Ctrl+Shift+F[/] on the page to make it frown.")
-    browser = None if args.no_browser else Browser(cfg.study.get("browser", "edge"), kiosk=False).open(f"{server.url}/arrow/")
-    console.print("Ctrl+C to stop.")
-    try:
-        while server.thread.is_alive():
-            server.thread.join(0.5)
-    except KeyboardInterrupt:
-        pass
-    if browser:
-        browser.close()
-    server.stop()
-    runtime.stop()
+    kiosk = bool(runtime.participant) and not args.windowed      # gaze is in window fractions: fullscreen
+    browser = None if args.no_browser else Browser(cfg.study.get("browser", "edge"), kiosk=kiosk).open(f"{server.url}/arrow/")
+    _serve_until_done(server, runtime, browser)
     st = writer.status()
     console.print(f"Stopped after {runtime.seq} look change(s); LLM spend so far ${st['spent_usd']:.3f} "
                   f"of ${st['budget_usd']:.2f}.")
@@ -512,6 +563,8 @@ def main(argv=None):
 
     e = sub.add_parser("export", help="combine all participants into data/exports/")
     e.add_argument("--rebuild", action="store_true", help="rebuild every merged.csv first")
+    e.add_argument("--inference", action="store_true",
+                   help="export the recorded inference sessions (data/inference/) to data/exports/inference/")
     e.set_defaults(func=cmd_export)
 
     d = sub.add_parser("dataset", help="build the clean, anonymised dataset/ from the raw sessions")
@@ -531,7 +584,7 @@ def main(argv=None):
     t = sub.add_parser("train", help="train the Generative-UI agent's look-scoring model on the study data")
     t.add_argument("--data", nargs="*", help="folders with participant data (default: data/)")
     t.add_argument("--include-pilot", action="store_true", help="also use data/_pilot/ (dry runs)")
-    t.add_argument("--include-live", action="store_true", help="also use data/_live/ (decisions logged by the agent)")
+    t.add_argument("--include-live", action="store_true", help="also use data/_live/ and data/inference/ (decisions logged by the agent)")
     t.add_argument("--synthetic", type=int, metavar="N", help="train on N fake participants instead (pipeline test)")
     t.add_argument("--seed", type=int, default=0, help="seed for --synthetic")
     t.add_argument("--C", type=float, default=0.05, help="inverse regularisation strength")
@@ -583,6 +636,14 @@ def main(argv=None):
     r.add_argument("--port", type=int, help="default: 8770")
     r.add_argument("--no-log", action="store_true", help="keep no record of emotion or decisions")
     r.add_argument("--no-browser", action="store_true", help="print the URL instead of opening a browser")
+    r.add_argument("--participant", help="record an inference session for this participant code, e.g. P201: consent, "
+                   "demographics, gaze calibration, SAM, ratings, debrief + all streams (data/inference/P201/)")
+    r.add_argument("--pilot", action="store_true", help="with --participant: save under data/_pilot/inference/")
+    g = r.add_mutually_exclusive_group()
+    g.add_argument("--gaze", dest="gaze", action="store_true", default=None,
+                   help="start the eye tracker of config/devices.yaml (default with --participant)")
+    g.add_argument("--no-gaze", dest="gaze", action="store_false", help="no eye tracker (and no gaze calibration)")
+    r.add_argument("--windowed", action="store_true", help="with --participant: normal window instead of kiosk")
     r.set_defaults(func=cmd_arrow)
 
     args = p.parse_args(argv)

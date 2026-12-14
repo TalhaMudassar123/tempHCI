@@ -75,8 +75,43 @@ def create_app(session=None, cfg=None):
         return need_session() or session.pilot_frown()
 
     # -- webcam gaze calibration (web/shell/js/steps/calibration.js) and live sensor view ----------
+    add_sensor_routes(app, lambda: session.sensing if session is not None else None,
+                      lambda: session._viewport())
+
+    # -- content review (run.py preview): every query, look and quiz answer ------------------------
+    @app.get("/api/review")
+    def review():
+        if session is not None:
+            return JSONResponse({"error": "not available during a session"}, status_code=404)
+        c = cfg
+        return {"looks": [{"id": k, **v} for k, v in c.study["looks"].items()], "app": c.study["app"],
+                "queries": [content.validate(q, c.looks) for q in c.queries]}
+
+    # -- misc --------------------------------------------------------------------------------------
+    @app.post("/api/warn")
+    def warn(payload: dict = Body(...)):
+        if session is not None:
+            session.warn(payload.get("message", "")[:200])
+        return {"ok": True}
+
+    @app.post("/api/abort")
+    def abort(payload: dict = Body(default={})):
+        if session is not None:
+            threading.Thread(target=session.abort, args=(payload.get("reason", "hotkey"),), daemon=True).start()
+        return {"ok": True}
+
+    app.mount("/", StaticFiles(directory=paths.WEB, html=True), name="web")
+    return app
+
+
+def add_sensor_routes(app, get_sensing, viewport):
+    """Gaze calibration (/api/calibration/*), the live sensor view (/api/live) and the researcher's webcam monitor.
+    Shared by the study server and the live agent (python run.py arrow --participant ...), so both calibrate the
+    webcam eye tracker with the same screens and the same validation error."""
+
     def gaze():
-        return session.sensing.gaze if session is not None and session.sensing is not None else None
+        sensing = get_sensing()
+        return sensing.gaze if sensing is not None else None
 
     @app.post("/api/calibration/start")
     def calibration_start():
@@ -114,7 +149,7 @@ def create_app(session=None, cfg=None):
         pts = [p for p in g.gaze_since(float(payload["t0"])) if p[0] <= float(payload["t1"])]
         if len(pts) < 3:
             return {"error": None, "samples": len(pts)}
-        w, h = session._viewport()
+        w, h = viewport()
         diag = (w * w + h * h) ** 0.5
         x, y = float(payload["x"]), float(payload["y"])
         errs = [(((px - x) * w) ** 2 + ((py - y) * h) ** 2) ** 0.5 / diag for _, px, py in pts]
@@ -122,43 +157,20 @@ def create_app(session=None, cfg=None):
 
     @app.get("/api/live")
     def live():
-        if session is None or session.sensing is None:
+        sensing = get_sensing()
+        if sensing is None:
             return {"sensors": [], "live": {}}
-        return {"sensors": session.sensing.status(), "live": session.sensing.live()}
+        return {"sensors": sensing.status(), "live": sensing.live()}
 
     @app.get("/monitor")
     def monitor():
         """Researcher view: annotated webcam feed. Never shown to the participant."""
         from fastapi.responses import StreamingResponse
         from .monitor import mjpeg
-        if session is None or session.sensing is None or not session.sensing.sensors:
+        sensing = get_sensing()
+        if sensing is None or not sensing.sensors:
             return JSONResponse({"error": "no webcam sensors running"}, status_code=409)
-        return StreamingResponse(mjpeg(session.sensing), media_type="multipart/x-mixed-replace; boundary=frame")
-
-    # -- content review (run.py preview): every query, look and quiz answer ------------------------
-    @app.get("/api/review")
-    def review():
-        if session is not None:
-            return JSONResponse({"error": "not available during a session"}, status_code=404)
-        c = cfg
-        return {"looks": [{"id": k, **v} for k, v in c.study["looks"].items()], "app": c.study["app"],
-                "queries": [content.validate(q, c.looks) for q in c.queries]}
-
-    # -- misc --------------------------------------------------------------------------------------
-    @app.post("/api/warn")
-    def warn(payload: dict = Body(...)):
-        if session is not None:
-            session.warn(payload.get("message", "")[:200])
-        return {"ok": True}
-
-    @app.post("/api/abort")
-    def abort(payload: dict = Body(default={})):
-        if session is not None:
-            threading.Thread(target=session.abort, args=(payload.get("reason", "hotkey"),), daemon=True).start()
-        return {"ok": True}
-
-    app.mount("/", StaticFiles(directory=paths.WEB, html=True), name="web")
-    return app
+        return StreamingResponse(mjpeg(sensing), media_type="multipart/x-mixed-replace; boundary=frame")
 
 
 class ServerThread:

@@ -1,8 +1,10 @@
 """Model-ready tables.
 
 merged.csv (per participant): one row per 100 ms with step / query / look labels, the facial-emotion
-stream, gaze (and which answer block it falls on), mouse and event counts.
-data/exports/: every participant stacked into one file per table.
+stream, gaze (and which answer block it falls on), skin conductance and heart rate (only when gsr.csv / hr.csv were
+recorded), mouse and event counts.
+data/exports/: every participant stacked into one file per table (study sessions);
+data/exports/inference/: the same for recorded inference sessions (python run.py arrow --participant ...).
 """
 
 import json
@@ -110,6 +112,23 @@ def _events(grid, events, t0):
     return grid
 
 
+def _physio(grid, gsr, hr, t0):
+    """GSR (mean per bin) and heart rate (latest), forward-filled: the sensors are slower than 10 Hz.
+    Added only when the session has the file, so webcam-only sessions keep their columns."""
+    added = []
+    if gsr is not None and "gsr_us" in gsr:
+        g = pd.DataFrame({"bin": _bin(gsr["t"], t0), "gsr_us": pd.to_numeric(gsr["gsr_us"], errors="coerce")})
+        grid = grid.join(g.groupby("bin")["gsr_us"].mean(), on="bin")
+        grid["gsr_us"] = grid["gsr_us"].ffill()
+        added.append("gsr_us")
+    if hr is not None and "hr_bpm" in hr:
+        h = pd.DataFrame({"bin": _bin(hr["t"], t0), "hr_bpm": pd.to_numeric(hr["hr_bpm"], errors="coerce")})
+        grid = grid.join(h.groupby("bin")["hr_bpm"].last(), on="bin")
+        grid["hr_bpm"] = grid["hr_bpm"].ffill()
+        added.append("hr_bpm")
+    return grid, added
+
+
 def _gaze_block(grid, aoi):
     """Which answer block (kind 'block' in aoi.csv) the gaze point falls on."""
     grid["gaze_block"] = ""
@@ -152,12 +171,13 @@ def merge_session(folder: Path):
     grid = _emotion(grid, _read(folder, "emotion"), t0)
     grid = _gaze(grid, _read(folder, "gaze"), t0)
     grid = _gaze_block(grid, _read(folder, "aoi"))
+    grid, physio = _physio(grid, _read(folder, "gsr"), _read(folder, "hr"), t0)
     grid = _mouse(grid, _read(folder, "mouse"), t0)
     grid = _events(grid, _read(folder, "events"), t0)
     grid.insert(1, "t_rel", (grid["bin"] * BIN_S).round(1))
     probs = [c for c in grid.columns if c.startswith("p_")]
     order = ["t", "t_rel", "step", "phase", "query_id", "look", "face", "emotion", *probs, "valence", "arousal",
-             "gaze_x", "gaze_y", "gaze_valid", "gaze_block", "mouse_x", "mouse_y", "mouse_dist",
+             "gaze_x", "gaze_y", "gaze_valid", "gaze_block", *physio, "mouse_x", "mouse_y", "mouse_dist",
              "clicks", "scrolls", "look_changes"]
     grid = grid.reindex(columns=order)
     grid.to_csv(folder / "merged.csv", index=False, float_format="%.5f")
@@ -170,16 +190,23 @@ def session_folders(root=paths.DATA):
             yield p
 
 
-def export_all(root=paths.DATA, out=paths.EXPORTS, rebuild=False):
+def export_all(root=paths.DATA, out=paths.EXPORTS, rebuild=False, inference=False):
+    """inference=True: the recorded inference sessions in data/inference/ (decisions.csv takes the place of
+    adaptations.csv; LLM calls in generations.csv)."""
     out.mkdir(parents=True, exist_ok=True)
-    tables = {"interactions_all": "interactions", "adaptations_all": "adaptations", "dataset_all": "merged",
-              "questionnaires_all": "questionnaires"}
+    tables = {"interactions_all": "interactions", "adaptations_all": "decisions" if inference else "adaptations",
+              "dataset_all": "merged", "questionnaires_all": "questionnaires"}
+    if inference:
+        tables["generations_all"] = "generations"
     frames = {k: [] for k in tables}
     sessions = []
     for folder in session_folders(root):
         info = json.loads((folder / "session.json").read_text(encoding="utf-8"))
         if rebuild or not (folder / "merged.csv").exists():
-            merge_session(folder)
+            try:
+                merge_session(folder)
+            except ValueError:            # no markers.csv: nothing happened in this session
+                pass
         for table, name in tables.items():
             df = _read(folder, name)
             if df is not None:
@@ -187,8 +214,9 @@ def export_all(root=paths.DATA, out=paths.EXPORTS, rebuild=False):
                     df.insert(0, "participant", info["participant"])
                 frames[table].append(df)
         sessions.append({"participant": info["participant"], "status": info["status"],
-                         "order": ">".join(info["plan"]["order"]), "started": info["started"],
-                         "duration_min": round(info["duration_s"] / 60, 1), "adaptations": info.get("adaptations", 0)})
+                         "order": ">".join((info.get("plan") or {}).get("order", [])), "started": info["started"],
+                         "duration_min": round(info.get("duration_s", 0) / 60, 1),
+                         "adaptations": info.get("adaptations", info.get("decisions", 0))})
     written = []
     for table, dfs in frames.items():
         if dfs:

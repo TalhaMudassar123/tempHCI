@@ -18,6 +18,7 @@ Live use of the agent writes decisions.csv in the same columns as adaptations.cs
 added to training later (`--include-live`).
 """
 
+import json
 from pathlib import Path
 
 import pandas as pd
@@ -36,6 +37,14 @@ def _read(path):
     return df if len(df) else None
 
 
+def _is_inference(folder):
+    info = folder / "session.json"
+    try:
+        return info.exists() and json.loads(info.read_text(encoding="utf-8")).get("mode") == "inference"
+    except ValueError:
+        return False
+
+
 def folders(roots=None, include_pilot=False, include_live=False):
     """Every folder (one participant, or one live run) that holds adaptation logs."""
     roots = [Path(r) for r in (roots or [paths.DATA])]
@@ -46,8 +55,9 @@ def folders(roots=None, include_pilot=False, include_live=False):
                 continue
             if "_pilot" in p.parts and not include_pilot:
                 continue
-            if "_live" in p.parts and not include_live:
-                continue
+            rel = p.relative_to(root).parts
+            if not include_live and ("_live" in p.parts or "inference" in rel or _is_inference(p)):
+                continue          # live runs and recorded inference sessions: decided by a trained policy
             if (p / "adaptations.csv").exists() or (p / "decisions.csv").exists():
                 out.append(p)
     return out

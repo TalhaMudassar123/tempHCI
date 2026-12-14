@@ -59,3 +59,14 @@ provenance of each query file), client screen size, calibration result, progress
 
 `python run.py export` → `data/exports/interactions_all.csv`, `adaptations_all.csv`, `dataset_all.csv` (all `merged`),
 `questionnaires_all.csv`, `sessions.csv`.
+
+## Recorded inference sessions
+
+`python run.py arrow --participant P201` writes the same files to `data/inference/P201/` (see
+[inference.md §4](inference.md#4-recording-participants-during-inference)), with these differences: questions are typed
+by the participant (`query_id` = `Q001`, `Q002`, … in order); `decisions.csv` takes the place of `adaptations.csv`;
+`interactions.csv` adds `question`, `generation_s`, `cost_usd` and has no quiz; `generations.csv` lists every LLM call;
+questionnaires add `sam` (`valence`, `arousal`, `dominance`, 1–9; tags `pre_session`, `post_session`);
+`merged.csv` adds `gsr_us` and `hr_bpm` when those sensors ran; `session.json` has `"mode": "inference"`.
+`python run.py export --inference` → `data/exports/inference/` (`interactions_all`, `adaptations_all` (from decisions),
+`dataset_all`, `questionnaires_all`, `generations_all`, `sessions`).

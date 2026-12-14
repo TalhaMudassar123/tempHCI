@@ -76,6 +76,8 @@ Silver (default) and Graphite themes; the layout is checked for overflow at 4 sc
 | `python run.py system-eval` | Automated system evaluation → `results/system_eval*` (about $0.10; `--no-llm` = replay only, free) |
 | `python run.py train-live` | Train the look scorer Live Arrow uses (best T1 model) → `models/genui_policy.joblib` |
 | `python run.py arrow` | Live Arrow (above) |
+| `python run.py arrow --participant P201` | **Recorded inference session**: Live Arrow with the study's recording (consent, demographics, gaze calibration, SAM, per-answer ratings, debrief; emotion, gaze, GSR/HR, behaviour, 10 Hz timeline) → `data/inference/P201/` ([docs/inference.md §4](docs/inference.md#4-recording-participants-during-inference)) |
+| `python run.py export --inference` | Stack all recorded inference sessions → `data/exports/inference/` |
 | `python run.py livetest-prepare` | Write the 4 live-test questions with the LLM, once (then review them) |
 | `python run.py livetest-report` | Adaptive vs. static, paired, with CIs and Wilcoxon tests → `results/livetest.*` |
 | `python run.py agent` | Make *any* web page emotion-adaptive with one script tag ([docs/inference.md](docs/inference.md)) |

@@ -6,6 +6,10 @@ agent does is logged in data/_live/<run>/ in the study's own formats:
   decisions.csv   one row per look change, same columns as adaptations.csv + policy / reason / scores,
                   so live use can be added to the training data later (`python run.py train --include-live`)
   looks.csv       every look put on screen
+plus, as in a study session (hci/agent/record.py): markers.csv, events.csv, mouse.csv, aoi.csv, questionnaires.csv,
+interactions.csv, generations.csv, session.json and, at the end, merged.csv.
+With `participant="P201"` the run is a recorded inference session in data/inference/P201/ (consent, demographics,
+SAM, gaze calibration, per-answer ratings, debrief; gaze, GSR and heart rate as in config/devices.yaml).
 With `log=False` the run folder is a temporary directory that is deleted on stop.
 """
 
@@ -13,7 +17,6 @@ import collections
 import datetime as dt
 import json
 import random
-import shutil
 import tempfile
 import threading
 from pathlib import Path
@@ -23,6 +26,8 @@ from ..clock import now
 from ..sensing import Sensing
 from ..storage import EMOTION_CLASSES, SCHEMAS, SNAPSHOT, SessionStore
 from . import policy as policies
+from . import record
+from .record import SessionExists  # noqa: F401  (re-exported for the CLI)
 
 LIVE = paths.DATA / "_live"
 
@@ -45,18 +50,30 @@ class Page:
 
 
 class AgentRuntime:
-    def __init__(self, cfg, sensors="config", policy="auto", log=True, seed=None):
+    def __init__(self, cfg, sensors="config", policy="auto", log=True, seed=None, participant=None, pilot=False,
+                 gaze=None, data_root=None):
+        """participant: record an inference session for this participant code (data/inference/<code>/).
+        gaze: start the eye tracker of config/devices.yaml (default: only when recording a participant)."""
         self.cfg = cfg
         self.agent_cfg = cfg.study.get("agent") or {}
         self.adapt_cfg = cfg.adaptation
         self.rng = random.Random(seed)
         self.policy, self.policy_note = policies.load(self.adapt_cfg, self.agent_cfg, policy, self.rng)
         stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-        self.log = log
-        self.folder = (LIVE / stamp) if log else Path(tempfile.mkdtemp(prefix="genui-agent-"))
+        self.participant = participant or None
+        self.pilot = pilot
+        self.log = log or bool(participant)
+        self.gaze = bool(participant) if gaze is None else bool(gaze)
+        if participant:
+            self.folder = record.folder_for(participant, pilot, data_root)
+            if (self.folder / "session.json").exists():
+                raise SessionExists(f"{paths.rel(self.folder)} already exists: use another participant code.")
+        else:
+            self.folder = ((data_root or LIVE) / stamp) if log else Path(tempfile.mkdtemp(prefix="genui-agent-"))
         self.store = SessionStore(self.folder)
         self.store.stream("decisions", DECISIONS)
         self.store.stream("looks")
+        self.rec = record.Recorder(self.store, self.participant, pilot)
         self.started = dt.datetime.now().astimezone().isoformat(timespec="seconds")
         self.sensors_mode = sensors
         self.sensing = None
@@ -72,30 +89,72 @@ class AgentRuntime:
     def start(self):
         if self.sensors_mode != "off":
             devices = dict(self.cfg.devices)
-            devices["eye_tracker"] = {"adapter": "none"}          # the agent only needs emotion
+            if not self.gaze:
+                devices["eye_tracker"] = {"adapter": "none"}      # anonymous demo: emotion (+ GSR / HR) only
             self.sensing = Sensing(self.store, mode=self.sensors_mode, devices=devices)
             self.sensing.start()
         self._save()
         return self
 
-    def stop(self):
+    def stop(self, status=None):
+        """Stop sensors, write the last rows and session.json, build merged.csv. status: complete | aborted | ...
+        (default: complete for an anonymous run, aborted for a participant who did not reach the end)."""
         with self._lock:
             for page in list(self.pages.values()):
                 self._close(page, {})
+            if status is None:
+                status = "aborted" if self.participant and self.rec.status != "complete" else "complete"
+            self.rec.finish(status)
             if self.sensing is not None:
                 self.sensing.stop()
+            self.t_end = now()
             self._save()
             self.store.close()
-        if not self.log:
-            shutil.rmtree(self.folder, ignore_errors=True)
+        withdrawn = self.rec.withdrawn or self.rec.status == "declined"
+        if not self.log or withdrawn:
+            record.delete(self.folder)
+        elif self.rec.step_no:
+            record.merge(self.folder, self.note)
+        self.rec.finished.set()
+
+    def discard(self):
+        """Startup failed (sensor, port): stop and delete everything, so the participant code can be used again."""
+        try:
+            if self.sensing is not None:
+                self.sensing.stop()
+        finally:
+            self.store.close()
+            if self.participant or not self.log:
+                record.delete(self.folder)
+
+    def finish(self, status="complete"):
+        """The participant reached the end screen (or declined consent): mark it; the CLI then stops everything."""
+        with self._lock:
+            for page in list(self.pages.values()):
+                self._close(page, {})
+            self.rec.finish(status)
+            self._save()
+        self.rec.finished.set()
+        return {"ok": True, "status": status}
+
+    @property
+    def done(self):
+        return self.rec.finished
 
     def _save(self):
-        self.store.write_json("run", {
+        llm = getattr(self, "llm_status", None)
+        info = {
             "started": self.started,
-            "policy": self.policy.info(), "policy_note": self.policy_note, "sensors": self.sensors_mode,
+            "policy": self.policy.info(), "policy_note": self.policy_note, "model": record.model_info(self.policy),
+            "sensors": self.sensors_mode, "gaze": self.gaze,
             "sensor_info": self.sensing.info() if self.sensing is not None else {},
-            "adaptation_rule": self.adapt_cfg, "baseline": self.baseline, "pages": len(self.pages), "decisions": self.seq,
-            "clock": {"t_zero": self.t_zero}})
+            "adaptation_rule": self.adapt_cfg, "baseline": self.baseline,
+            "baseline_samples": getattr(self, "baseline_samples", None), "pages": len(self.pages), "decisions": self.seq,
+            "llm": llm() if callable(llm) else None,
+            "clock": {"t_zero": self.t_zero}}
+        self.store.write_json("run", info)
+        self.store.write_json("session", {**self.rec.info(self.t_zero, self.started, getattr(self, "t_end", None)),
+                                          **{k: v for k, v in info.items() if k not in ("started", "clock")}})
 
     def note(self, msg):
         self.notes.append((dt.datetime.now().strftime("%H:%M:%S"), msg))
@@ -118,9 +177,12 @@ class AgentRuntime:
         t = now()
         if phase == "start":
             self._calib_t = t
+            self.rec.step("baseline", "start", t=t)
             return {"ok": True}
         if phase == "skip":
+            self.rec.q(t, "baseline", "", "camera_check", "skipped", 1)
             return {"ok": True, "baseline": None}
+        self.rec.step("baseline", "end", t=t)
         if self._calib_t is None:
             return {"ok": False, "error": "calibrate start first"}
         faces = [s for s in self.samples(self._calib_t) if str(s.get("face")) in ("1", "True", "true")]
@@ -136,6 +198,7 @@ class AgentRuntime:
         base["neg"] = round(sum(base.get(f"p_{c}") or 0.0 for c in self.adapt_cfg["negative_classes"]), 4)
         with self._lock:
             self.baseline = base
+            self.baseline_samples = len(faces)
             for page in self.pages.values():
                 page.adapter.cfg = self._adapt_cfg()
         self._save()
@@ -159,6 +222,7 @@ class AgentRuntime:
                 "sensors": self.sensors_mode, "sensor_status": self.sensing.status() if self.sensing else [],
                 "emotion": live, "window": self.snapshot(), "pages": sum(not p.closed for p in self.pages.values()),
                 "decisions": self.seq, "log": paths.rel(self.folder) if self.log else None,
+                "participant": self.participant, "recording": self.rec.status, "gaze": self.gaze,
                 "baseline": self.baseline is not None,
                 "poll_ms": self.adapt_cfg["poll_ms"], "prompt": self.adapt_cfg["prompt"],
                 "looks": [{"id": k, **v} for k, v in self.cfg.study["looks"].items()]}
@@ -277,6 +341,44 @@ class AgentRuntime:
             self._close(page, outcome or {})
             return {"ok": True}
 
+    # ------------------------------------------------------------------ recording (hci/agent/record.py)
+    def step(self, kind, event="start", query_id="", t=None, data=None):
+        out = self.rec.step(kind, event, query_id, t, data)
+        if out.get("ok"):
+            if kind == "consent" and event == "end" and data is not None and not data.get("agreed"):
+                self.finish("declined")
+            elif kind == "end" and event == "start":
+                self.finish("withdrawn" if self.rec.withdrawn else "complete")
+            else:
+                self._save()
+        return out
+
+    def _active_page(self):
+        open_pages = [p for p in self.pages.values() if not p.closed]
+        return open_pages[-1] if open_pages else None
+
+    def log_behaviour(self, batch):
+        with self._lock:
+            page = self._active_page()
+            mouse = self.rec.log(batch, look_of=lambda: page.adapter.current if page else "",
+                                 query_of=lambda: page.content_id if page else "")
+            if mouse and self.sensing is not None:
+                self.sensing.context.mouse = (mouse[-1][1], mouse[-1][2])
+        return {"ok": True}
+
+    def set_client_info(self, info):
+        self.rec.set_client_info(info or {})
+        self._save()
+        return {"ok": True}
+
+    def session_info(self):
+        """What the page needs to run the participant screens (web/arrow/participant.js)."""
+        return {"participant": self.participant, "pilot": self.pilot, "recording": self.rec.status,
+                "done": list(self.rec.done_steps), "current": self.rec.open[1] if self.rec.open else "",
+                "gaze": bool(self.sensing is not None and self.sensing.gaze is not None),
+                "calibration": self.cfg.study.get("calibration") or {},
+                "title": self.cfg.study.get("study_title", "")}
+
     def _close(self, page, outcome):
         if page.closed:
             return
@@ -290,10 +392,13 @@ class AgentRuntime:
                 t1 = page.looks[i + 1][1] if i + 1 < len(page.looks) else t_end
                 on_new = round(t1 - page.looks[i][1], 2)
             self.store.write("decisions", self._row(page, rec, on_new, final, outcome))
+        extra = getattr(page, "extra", None)
+        self.rec.interaction(page, outcome, record.emotion_rows(self.folder, self.sensing), self._adapt_cfg(),
+                             extra() if callable(extra) else extra)
         self._save()
 
     def _row(self, page, rec, on_new, final, outcome):
-        row = {"participant": "live", "query_id": page.content_id, "query_type": page.query_type, "attempt": 1,
+        row = {"participant": self.participant or "live", "query_id": page.content_id, "query_type": page.query_type, "attempt": 1,
                **rec, "t": f"{rec['t']:.4f}", "response": rec["response"] or "none",
                "time_on_new_look_s": on_new, "final_look": final,
                "satisfaction": outcome.get("satisfaction", ""), "preferred_look": outcome.get("preferred", ""),

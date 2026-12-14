@@ -1,6 +1,10 @@
 // Arrow, live: ask anything; the answer is written one look at a time and changes when the camera reads confusion.
 // Server: hci/agent/arrow.py (+ the agent API in hci/agent/server.py).
+// Recording: clicks, keys (type only), mouse, scrolls and the on-screen answer blocks are logged with the study's
+// logger (/shell/js/hci.js -> events.csv, mouse.csv, aoi.csv). With `--participant` the participant screens in
+// participant.js run before and after the chat, and every answer is rated (hci/agent/record.py).
 import { GLYPH, WORDMARK } from '/core/brand.js';
+import { HCI } from '/shell/js/hci.js';
 import { icon } from '/core/icons.js';
 import { neuralField } from '/core/neural.js';
 import { renderLook } from '/genui/render.js';
@@ -28,8 +32,22 @@ const SUGGEST = [
 ];
 
 const cfg = await api('/arrow/config');
+const session = await api('/agent/session');
+const P = session.participant ? await import('./participant.js') : null;
+await HCI.syncClock().catch(() => {});
+const clientInfo = () => ({
+  screenWidth: screen.width, screenHeight: screen.height, innerWidth, innerHeight,
+  devicePixelRatio, userAgent: navigator.userAgent, language: navigator.language,
+  fullscreen: innerWidth === screen.width && innerHeight === screen.height,
+});
+HCI.post('/api/client-info', clientInfo());
+addEventListener('resize', () => HCI.post('/api/client-info', clientInfo()));
+if (P && !(await P.intake(session))) await new Promise(() => {});      // declined: stay on the thank-you screen
 const app = cfg.app || { name: 'Arrow', model: 'Arrow 2', user_name: 'Student', plan: '' };
 const LOOKS = Object.fromEntries((cfg.looks || []).map((l) => [l.id, l]));
+let busy = false;
+let active = null;          // the turn the camera adapts (always the newest)
+const log = (ev) => HCI.log({ query_id: active?.qid || '', ...ev });
 const meta = (id) => LOOKS[id] || { id, label: id, hint: '', icon: 'file' };
 const POLL = cfg.poll_ms || 500;
 const PROMPT_S = cfg.prompt || 8;
@@ -43,7 +61,7 @@ root.innerHTML = `
 <div class="ar" id="ar">
   <aside class="ar-side">
     <div class="ar-brand">${WORDMARK}<button class="ar-side-i" id="close-side" aria-label="Close menu">${icon('sidebar')}</button></div>
-    <button class="ar-new" id="new-chat">${icon('compose')}New chat</button>
+    <button class="ar-new" id="new-chat" ${P ? 'hidden' : ''}>${icon('compose')}New chat</button>
     <div class="ar-group ar-label">This session</div>
     <ul class="ar-chats" id="chats"><li class="on">New chat</li></ul>
     <div class="ar-me">
@@ -62,6 +80,7 @@ root.innerHTML = `
     <header class="ar-top">
       <button class="ar-burger" id="burger" aria-label="Menu">${icon('sidebar')}</button>
       <span class="ar-model">${esc(app.model || 'Arrow')}${icon('chevron')}</span>
+      ${P ? `<button class="btn ghost ar-finish" id="finish" data-log="finish" data-aoi="ui:finish">${icon('check')}Finish session</button>` : ''}
       <span class="ar-sense" id="sense" title="What Arrow reads from your camera">
         <span class="ar-dot ${camera ? '' : 'off'}" id="dot"></span><span class="txt">${camera ? 'Camera <b id="mood">starting</b>' : 'Camera <b>off</b>'}</span>
       </span>
@@ -78,7 +97,7 @@ root.innerHTML = `
       </div>
     </main>
     <footer class="ar-dock">
-      <form class="ar-composer" id="composer">
+      <form class="ar-composer" id="composer" data-aoi="ui:ask">
         <textarea class="ar-input" id="input" rows="1" placeholder="Message ${esc(app.name || 'Arrow')}" maxlength="600"></textarea>
         <div class="ar-composer-row">
           <span class="ar-topic">${icon('sparkles')}Adapts to you</span>
@@ -150,7 +169,13 @@ async function moodLoop() {
 moodLoop();
 
 addEventListener('keydown', (e) => {                // simulated frown (only with --sensors mock)
-  if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'f') api('/agent/frown', {});
+  if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'f') { log({ event: 'pilot_frown' }); api('/agent/frown', {}); }
+  if (P && e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'q') {     // researcher stop, as in the study app
+    e.preventDefault();
+    log({ event: 'researcher_stop' });
+    if (active) active.close();
+    HCI.flush().then(() => HCI.post('/api/abort', { reason: 'Ctrl+Shift+Q' })).then(() => P.stopped());
+  }
 });
 
 // ------------------------------------------------------------------------------------------- camera check
@@ -167,7 +192,8 @@ async function calibrate() {
     slot.querySelector('#cal-go').addEventListener('click', () => res('go'), { once: true });
     slot.querySelector('#cal-skip').addEventListener('click', () => res('skip'), { once: true });
   });
-  if (choice === 'skip') { slot.innerHTML = ''; return; }
+  log({ event: choice === 'skip' ? 'camera_check_skip' : 'camera_check_start' });
+  if (choice === 'skip') { slot.innerHTML = ''; await api('/agent/calibrate', { phase: 'skip' }); return; }
   slot.querySelector('.row').innerHTML = '';
   await api('/agent/calibrate', { phase: 'start' });
   const ring = slot.querySelector('#ring');
@@ -177,6 +203,7 @@ async function calibrate() {
     await sleep(100);
   }
   const r = await api('/agent/calibrate', { phase: 'end' });
+  log({ event: 'camera_check_end', detail: { ok: r.ok !== false, samples: r.samples } });
   slot.querySelector('p').innerHTML = r.ok ? '<b>Done</b>Arrow now compares your expression with your own calm face.'
     : `<b>Camera check failed</b>${esc(r.error || 'No face was seen.')} You can still use Arrow.`;
   await sleep(1800);
@@ -189,15 +216,15 @@ $('#recal').addEventListener('click', async () => {
   }
   await calibrate();
 });
+if (P) P.step('chat', 'start');
 calibrate();
 
 // ------------------------------------------------------------------------------------------- answers
-let busy = false;
-let active = null;          // the turn the camera adapts (always the newest)
 
 class Turn {
   constructor(question) {
     this.question = question;
+    this.qid = '';
     this.blocks = {};       // look -> blocks (client cache, so "Go back" is instant)
     this.current = null;
     this.seen = [];
@@ -222,8 +249,9 @@ class Turn {
     requestAnimationFrame(() => scroll.scrollTo({ top: this.el.offsetTop - 80, behavior: 'smooth' }));
   }
 
-  show(look, blocks, info) {
+  show(look, blocks, info, reason = 'initial', id = '') {
     this.current = look;
+    HCI.ctx.look = look;
     this.blocks[look] = blocks;
     if (!this.seen.includes(look)) this.seen.push(look);
     this.counts = { scrolls: 0, clicks: 0, mouse_px: 0 };
@@ -237,6 +265,8 @@ class Turn {
     ans.innerHTML = '';
     ans.appendChild(renderLook(blocks, look));
     if (info) this.q('.ar-meta').textContent = `Written by ${info.model || info.provider} in ${Number(info.seconds || 0).toFixed(1)} s${info.fallbacks && info.fallbacks.length ? ' (fallback)' : ''}`;
+    log({ event: reason === 'initial' ? 'answer_shown' : `look_${reason}`, item: look, detail: id ? { id } : undefined });
+    requestAnimationFrame(snapAoi);
   }
 
   rewriting(look, on) {
@@ -262,14 +292,16 @@ class Turn {
       this.prompt = false;
       return;
     }
-    this.show(d.to, r.blocks, r);
+    this.show(d.to, r.blocks, r, 'auto', d.id);
     scroll.scrollTo({ top: this.el.offsetTop - 70, behavior: 'smooth' });
     const slot = this.q('.ar-prompt-slot');
-    slot.innerHTML = `<div class="pt-prompt">${icon('sparkles')}
+    slot.innerHTML = `<div class="pt-prompt" data-aoi="ui:prompt">${icon('sparkles')}
       <p>You looked unsure, so I rewrote this as <b>${esc(meta(d.to).label)}</b>.<small>Keep this view, or go back to ${esc(meta(from).label)}?</small></p>
       <button class="btn primary" data-r="keep">Keep this view</button>
       <button class="btn ghost" data-r="back">Go back</button>
       <div class="pt-prompt-bar"></div></div>`;
+    log({ event: 'prompt_shown', item: d.to, detail: { id: d.id, from } });
+    requestAnimationFrame(snapAoi);
     slot.querySelector('.pt-prompt-bar').animate([{ transform: 'scaleX(1)' }, { transform: 'scaleX(0)' }],
       { duration: PROMPT_S * 1000, easing: 'linear', fill: 'forwards' });
     const response = await Promise.race([
@@ -277,9 +309,10 @@ class Turn {
       sleep(PROMPT_S * 1000).then(() => 'none'),
     ]);
     slot.innerHTML = '';
+    log({ event: `prompt_${response}`, detail: { id: d.id } });
     await api('/agent/resolve', { cid: this.cid, id: d.id, response });
     if (response === 'back') {
-      this.show(from, this.blocks[from]);
+      this.show(from, this.blocks[from], null, 'back', d.id);
       api('/arrow/back', { cid: this.cid, look: from });
     }
     this.prompt = false;
@@ -288,6 +321,7 @@ class Turn {
   async pick() {
     if (this.prompt || this.picker || this.closed || !this.current) return;
     this.picker = true;
+    log({ event: 'picker_open' });
     const rank = await api('/agent/rank', { cid: this.cid, behaviour: this.counts });
     const scores = rank.scores || {};
     const order = Object.keys(LOOKS).filter((l) => l !== this.current);
@@ -308,11 +342,12 @@ class Turn {
       addEventListener('keydown', function esc(e) { if (e.key === 'Escape') { removeEventListener('keydown', esc); res(null); } });
     });
     ov.remove();
+    log({ event: 'picker_close', item: choice || '' });
     if (choice) {
       const m = await api('/agent/manual', { cid: this.cid, to: choice });
       if (m.ok !== false) {
         const r = await this.fetchLook(choice, 'manual');
-        if (r.blocks) this.show(choice, r.blocks, r);
+        if (r.blocks) this.show(choice, r.blocks, r, 'manual', m.id || '');
         else this.error(r.error);
       }
     }
@@ -324,10 +359,22 @@ class Turn {
     this.q('.ar-toolbar').classList.remove('pending');
   }
 
-  close() {
+  /** Participant sessions: rate the answer first (the rating is part of its interactions.csv row). */
+  async finish() {
+    if (this.closed) return;
+    while (this.prompt || this.picker) await sleep(100);
+    const tDone = HCI.now();
+    log({ event: 'done' });
+    const rating = P && this.cid ? await P.rateAnswer(this, LOOKS) : {};
+    this.close({ ...rating, t_done: tDone });
+  }
+
+  close(outcome = {}) {
+    if (this.closed) return;
     this.closed = true;
     this.el.classList.add('old');
-    if (this.cid) navigator.sendBeacon('/agent/end', JSON.stringify({ cid: this.cid }));
+    HCI.ctx.look = '';
+    if (this.cid) navigator.sendBeacon('/agent/end', JSON.stringify({ cid: this.cid, ...outcome }));
   }
 
   async poll() {
@@ -343,7 +390,23 @@ class Turn {
 const THINKING = `<div class="ar-thinking"><div class="ar-thinking-t"><span class="ar-pulse"></span>Thinking…</div>
   <div class="ar-skel w1"></div><div class="ar-skel w2"></div><div class="ar-skel w3"></div><div class="ar-skel w4"></div></div>`;
 
-scroll.addEventListener('scroll', () => { if (active) active.counts.scrolls += 1; }, { passive: true });
+// On-screen rectangles of the answer blocks (data-aoi="block:<look>:<n>:<type>", from render.js) and the controls of
+// the newest answer, re-logged on render, scroll and resize: merged.csv maps the gaze point onto them (gaze_block).
+function snapAoi() {
+  const scope = [active?.el, $('#composer'), $('#finish'), document.querySelector('.pt-overlay')].filter(Boolean);
+  const els = scope.flatMap((el) => [el, ...el.querySelectorAll('[data-aoi]')]).filter((x) => x.dataset.aoi && x.offsetParent);
+  HCI.aoi('block', els.map((x) => {
+    const r = x.getBoundingClientRect();
+    return { id: x.dataset.aoi, x0: r.left / innerWidth, y0: r.top / innerHeight, x1: r.right / innerWidth, y1: r.bottom / innerHeight };
+  }).filter((r) => r.y1 > 0 && r.y0 < 1));
+}
+let scrollTimer;
+scroll.addEventListener('scroll', () => {
+  if (active) active.counts.scrolls += 1;
+  clearTimeout(scrollTimer);
+  scrollTimer = setTimeout(() => { log({ event: 'scroll', detail: { y: Math.round(scroll.scrollTop) } }); snapAoi(); }, 200);
+}, { passive: true });
+addEventListener('resize', () => requestAnimationFrame(snapAoi));
 addEventListener('click', () => { if (active) active.counts.clicks += 1; });
 let last = null;
 addEventListener('mousemove', (e) => {
@@ -358,6 +421,8 @@ $('#composer').addEventListener('submit', async (e) => {
   busy = true;
   input.value = '';
   autosize();
+  if (active && P) await active.finish();
+  log({ event: 'ask', detail: { chars: question.length } });
   $('#hello')?.remove();
   $('#main-col').classList.add('reading');
   net.pause();
@@ -371,10 +436,20 @@ $('#composer').addEventListener('submit', async (e) => {
   const r = await api('/arrow/ask', { question });
   busy = false;
   autosize();
-  if (!r.blocks) { turn.error(r.error); return; }
+  if (!r.blocks) { turn.error(r.error); turn.closed = true; active = null; return; }
   turn.cid = r.cid;
+  turn.qid = r.query_id || '';
   turn.show(r.look, r.blocks, r);
   turn.poll();
+});
+
+$('#finish')?.addEventListener('click', async () => {
+  if (busy || !(await P.confirmFinish())) return;
+  busy = true;
+  if (active) await active.finish();
+  active = null;
+  net.pause();
+  await P.outro(LOOKS);
 });
 
 addEventListener('pagehide', () => active && active.close());

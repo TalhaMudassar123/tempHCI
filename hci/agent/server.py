@@ -15,6 +15,8 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from .. import paths
+from ..clock import now
+from ..server import add_sensor_routes
 from .generate import Generator, GeneratorUnavailable
 
 LOCAL_ORIGINS = r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
@@ -69,7 +71,40 @@ def create_agent_app(runtime, arrow=None):
             p = json.loads(await request.body() or b"{}")
         except ValueError:
             return JSONResponse({"ok": False}, status_code=400)
-        return runtime.end(p.get("cid", ""), {k: p.get(k, "") for k in ("satisfaction", "preferred")})
+        return runtime.end(p.get("cid", ""), {k: p.get(k, "") for k in ("satisfaction", "preferred", "t_done")})
+
+    # -- recording: the study's logging protocol (web/shell/js/hci.js) and participant steps (hci/agent/record.py)
+    @app.get("/api/clock")
+    def clock():
+        return {"t": now()}
+
+    @app.post("/api/log")
+    async def log(request: Request):              # also reached by navigator.sendBeacon (text/plain)
+        try:
+            batch = json.loads(await request.body() or b"{}")
+        except ValueError:
+            return JSONResponse({"ok": False}, status_code=400)
+        return runtime.log_behaviour(batch)
+
+    @app.post("/api/client-info")
+    def client_info(p: dict = Body(...)):
+        return runtime.set_client_info(p)
+
+    @app.get("/agent/session")
+    def session():
+        return runtime.session_info()
+
+    @app.post("/agent/step")
+    def step(p: dict = Body(...)):
+        return runtime.step(str(p.get("type", "")), str(p.get("event", "start")), str(p.get("query_id", "")),
+                            p.get("t"), p.get("data"))
+
+    @app.post("/api/abort")
+    def abort(p: dict = Body(default={})):
+        runtime.rec.q(now(), "abort", "", "session", "reason", str(p.get("reason", "hotkey"))[:100])
+        return runtime.finish("aborted")
+
+    add_sensor_routes(app, lambda: runtime.sensing, runtime.rec.viewport)
 
     @app.post("/agent/frown")
     def frown():
